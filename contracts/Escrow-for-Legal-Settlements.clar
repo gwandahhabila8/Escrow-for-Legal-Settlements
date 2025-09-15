@@ -10,6 +10,10 @@
 (define-constant ERR_ESCROW_ALREADY_COMPLETED (err u108))
 (define-constant ERR_INVALID_AMOUNT (err u109))
 (define-constant ERR_DISPUTE_ALREADY_RAISED (err u110))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u111))
+(define-constant ERR_MILESTONE_ALREADY_COMPLETED (err u112))
+(define-constant ERR_ALL_MILESTONES_COMPLETED (err u113))
+(define-constant ERR_INVALID_MILESTONE_INDEX (err u114))
 
 (define-data-var escrow-id-nonce uint u0)
 
@@ -39,6 +43,26 @@
 (define-map authorized-arbitrators
     principal
     bool
+)
+
+(define-map escrow-milestones
+    {
+        escrow-id: uint,
+        milestone-index: uint,
+    }
+    {
+        description: (string-ascii 200),
+        amount: uint,
+        completed: bool,
+        completed-at: (optional uint),
+        approved-by-plaintiff: bool,
+        approved-by-defendant: bool,
+    }
+)
+
+(define-map escrow-milestone-count
+    uint
+    uint
 )
 
 (define-public (initialize-arbitrator (arbitrator principal))
@@ -342,15 +366,17 @@
     )
 )
 
-(define-public (bulk-create-escrows (escrow-list (list 10
+(define-public (bulk-create-escrows (escrow-list (list
+    10
     {
-    plaintiff: principal,
-    defendant: principal,
-    arbitrator: principal,
-    amount: uint,
-    settlement-terms: (string-ascii 500),
-    duration-blocks: uint,
-})))
+        plaintiff: principal,
+        defendant: principal,
+        arbitrator: principal,
+        amount: uint,
+        settlement-terms: (string-ascii 500),
+        duration-blocks: uint,
+    }
+)))
     (ok (map create-single-escrow escrow-list))
 )
 
@@ -366,6 +392,223 @@
         (get arbitrator escrow-params) (get amount escrow-params)
         (get settlement-terms escrow-params)
         (get duration-blocks escrow-params)
+    )
+)
+
+(define-public (create-milestone-escrow
+        (plaintiff principal)
+        (defendant principal)
+        (arbitrator principal)
+        (settlement-terms (string-ascii 500))
+        (duration-blocks uint)
+        (milestones (list 10 {
+            description: (string-ascii 200),
+            amount: uint,
+        }))
+    )
+    (let (
+            (escrow-id (+ (var-get escrow-id-nonce) u1))
+            (current-block burn-block-height)
+            (expiry-block (+ current-block duration-blocks))
+            (total-amount (fold + (map get-milestone-amount milestones) u0))
+        )
+        (asserts! (> total-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (> (len milestones) u0) ERR_INVALID_AMOUNT)
+        (asserts! (is-some (map-get? authorized-arbitrators arbitrator))
+            ERR_NOT_AUTHORIZED
+        )
+        (asserts! (>= (stx-get-balance tx-sender) total-amount)
+            ERR_INSUFFICIENT_FUNDS
+        )
+
+        (try! (stx-transfer? total-amount tx-sender (as-contract tx-sender)))
+
+        (map-set escrows escrow-id {
+            plaintiff: plaintiff,
+            defendant: defendant,
+            arbitrator: arbitrator,
+            amount: total-amount,
+            status: "pending",
+            created-at: current-block,
+            expires-at: expiry-block,
+            settlement-terms: settlement-terms,
+            dispute-raised: false,
+            plaintiff-agrees: false,
+            defendant-agrees: false,
+            arbitrator-decision: none,
+        })
+
+        (map-set escrow-funds escrow-id total-amount)
+        (map-set escrow-milestone-count escrow-id (len milestones))
+        (var-set escrow-id-nonce escrow-id)
+
+        (fold setup-single-milestone milestones {
+            escrow-id: escrow-id,
+            index: u0,
+        })
+        (ok escrow-id)
+    )
+)
+
+(define-private (get-milestone-amount (milestone {
+    description: (string-ascii 200),
+    amount: uint,
+}))
+    (get amount milestone)
+)
+
+(define-private (setup-single-milestone
+        (milestone {
+            description: (string-ascii 200),
+            amount: uint,
+        })
+        (acc {
+            escrow-id: uint,
+            index: uint,
+        })
+    )
+    (begin
+        (map-set escrow-milestones {
+            escrow-id: (get escrow-id acc),
+            milestone-index: (get index acc),
+        } {
+            description: (get description milestone),
+            amount: (get amount milestone),
+            completed: false,
+            completed-at: none,
+            approved-by-plaintiff: false,
+            approved-by-defendant: false,
+        })
+        {
+            escrow-id: (get escrow-id acc),
+            index: (+ (get index acc) u1),
+        }
+    )
+)
+
+(define-public (approve-milestone
+        (escrow-id uint)
+        (milestone-index uint)
+    )
+    (let (
+            (escrow-data (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+            (milestone-key {
+                escrow-id: escrow-id,
+                milestone-index: milestone-index,
+            })
+            (milestone-data (unwrap! (map-get? escrow-milestones milestone-key)
+                ERR_MILESTONE_NOT_FOUND
+            ))
+        )
+        (asserts!
+            (or
+                (is-eq tx-sender (get plaintiff escrow-data))
+                (is-eq tx-sender (get defendant escrow-data))
+            )
+            ERR_INVALID_PARTY
+        )
+        (asserts! (is-eq (get status escrow-data) "pending")
+            ERR_ESCROW_NOT_PENDING
+        )
+        (asserts! (< burn-block-height (get expires-at escrow-data))
+            ERR_ESCROW_EXPIRED
+        )
+        (asserts! (is-eq (get completed milestone-data) false)
+            ERR_MILESTONE_ALREADY_COMPLETED
+        )
+
+        (let ((updated-milestone (if (is-eq tx-sender (get plaintiff escrow-data))
+                (merge milestone-data { approved-by-plaintiff: true })
+                (merge milestone-data { approved-by-defendant: true })
+            )))
+            (map-set escrow-milestones milestone-key updated-milestone)
+
+            (if (and (get approved-by-plaintiff updated-milestone) (get approved-by-defendant updated-milestone))
+                (complete-milestone escrow-id milestone-index)
+                (ok true)
+            )
+        )
+    )
+)
+
+(define-private (complete-milestone
+        (escrow-id uint)
+        (milestone-index uint)
+    )
+    (let (
+            (escrow-data (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+            (milestone-key {
+                escrow-id: escrow-id,
+                milestone-index: milestone-index,
+            })
+            (milestone-data (unwrap! (map-get? escrow-milestones milestone-key)
+                ERR_MILESTONE_NOT_FOUND
+            ))
+            (milestone-amount (get amount milestone-data))
+            (current-balance (unwrap! (map-get? escrow-funds escrow-id) ERR_ESCROW_NOT_FOUND))
+        )
+        (begin
+            (try! (as-contract (stx-transfer? milestone-amount tx-sender (get defendant escrow-data))))
+
+            (map-set escrow-milestones milestone-key
+                (merge milestone-data {
+                    completed: true,
+                    completed-at: (some burn-block-height),
+                })
+            )
+
+            (map-set escrow-funds escrow-id (- current-balance milestone-amount))
+
+            (if (is-eq (- current-balance milestone-amount) u0)
+                (map-set escrows escrow-id
+                    (merge escrow-data { status: "completed" })
+                )
+                true
+            )
+
+            (ok true)
+        )
+    )
+)
+
+(define-public (reject-milestone
+        (escrow-id uint)
+        (milestone-index uint)
+    )
+    (let (
+            (escrow-data (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+            (milestone-key {
+                escrow-id: escrow-id,
+                milestone-index: milestone-index,
+            })
+            (milestone-data (unwrap! (map-get? escrow-milestones milestone-key)
+                ERR_MILESTONE_NOT_FOUND
+            ))
+        )
+        (asserts!
+            (or
+                (is-eq tx-sender (get plaintiff escrow-data))
+                (is-eq tx-sender (get defendant escrow-data))
+            )
+            ERR_INVALID_PARTY
+        )
+        (asserts! (is-eq (get status escrow-data) "pending")
+            ERR_ESCROW_NOT_PENDING
+        )
+        (asserts! (< burn-block-height (get expires-at escrow-data))
+            ERR_ESCROW_EXPIRED
+        )
+        (asserts! (is-eq (get completed milestone-data) false)
+            ERR_MILESTONE_ALREADY_COMPLETED
+        )
+
+        (map-set escrow-milestones milestone-key
+            (merge milestone-data {
+                approved-by-plaintiff: false,
+                approved-by-defendant: false,
+            })
+        )
+        (ok true)
     )
 )
 
@@ -448,5 +691,32 @@
             total-escrows: total-escrows,
             contract-balance: contract-balance,
         }
+    )
+)
+
+(define-read-only (get-milestone-details
+        (escrow-id uint)
+        (milestone-index uint)
+    )
+    (map-get? escrow-milestones {
+        escrow-id: escrow-id,
+        milestone-index: milestone-index,
+    })
+)
+
+(define-read-only (get-milestone-count (escrow-id uint))
+    (default-to u0 (map-get? escrow-milestone-count escrow-id))
+)
+
+(define-read-only (is-milestone-completed
+        (escrow-id uint)
+        (milestone-index uint)
+    )
+    (match (map-get? escrow-milestones {
+        escrow-id: escrow-id,
+        milestone-index: milestone-index,
+    })
+        milestone-data (get completed milestone-data)
+        false
     )
 )

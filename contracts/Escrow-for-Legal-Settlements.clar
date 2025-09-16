@@ -14,8 +14,17 @@
 (define-constant ERR_MILESTONE_ALREADY_COMPLETED (err u112))
 (define-constant ERR_ALL_MILESTONES_COMPLETED (err u113))
 (define-constant ERR_INVALID_MILESTONE_INDEX (err u114))
+(define-constant ERR_INSUFFICIENT_FEE_BALANCE (err u115))
+(define-constant ERR_INVALID_FEE_RATE (err u116))
 
 (define-data-var escrow-id-nonce uint u0)
+
+(define-constant PLATFORM_FEE_RATE u200)
+(define-constant ARBITRATOR_FEE_RATE u300)
+(define-constant FEE_DENOMINATOR u10000)
+
+(define-data-var platform-fee-balance uint u0)
+(define-data-var total-platform-fees-collected uint u0)
 
 (define-map escrows
     uint
@@ -62,6 +71,11 @@
 
 (define-map escrow-milestone-count
     uint
+    uint
+)
+
+(define-map arbitrator-earnings
+    principal
     uint
 )
 
@@ -152,12 +166,45 @@
     )
 )
 
+(define-private (calculate-platform-fee (amount uint))
+    (/ (* amount PLATFORM_FEE_RATE) FEE_DENOMINATOR)
+)
+
+(define-private (calculate-arbitrator-fee (amount uint))
+    (/ (* amount ARBITRATOR_FEE_RATE) FEE_DENOMINATOR)
+)
+
+(define-private (distribute-fees
+        (amount uint)
+        (arbitrator principal)
+    )
+    (let (
+            (platform-fee (calculate-platform-fee amount))
+            (arbitrator-fee (calculate-arbitrator-fee amount))
+            (current-arbitrator-earnings (default-to u0 (map-get? arbitrator-earnings arbitrator)))
+        )
+        (begin
+            (var-set platform-fee-balance
+                (+ (var-get platform-fee-balance) platform-fee)
+            )
+            (var-set total-platform-fees-collected
+                (+ (var-get total-platform-fees-collected) platform-fee)
+            )
+            (map-set arbitrator-earnings arbitrator
+                (+ current-arbitrator-earnings arbitrator-fee)
+            )
+            (- amount (+ platform-fee arbitrator-fee))
+        )
+    )
+)
+
 (define-private (execute-settlement (escrow-id uint))
     (let (
             (escrow-data (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
             (amount (unwrap! (map-get? escrow-funds escrow-id) ERR_ESCROW_NOT_FOUND))
+            (net-amount (distribute-fees amount (get arbitrator escrow-data)))
         )
-        (try! (as-contract (stx-transfer? amount tx-sender (get defendant escrow-data))))
+        (try! (as-contract (stx-transfer? net-amount tx-sender (get defendant escrow-data))))
 
         (map-set escrows escrow-id (merge escrow-data { status: "completed" }))
         (map-delete escrow-funds escrow-id)
@@ -221,13 +268,21 @@
 
         (if decision
             (begin
-                (try! (as-contract (stx-transfer? amount tx-sender (get defendant escrow-data))))
+                (let ((net-amount (distribute-fees amount (get arbitrator escrow-data))))
+                    (try! (as-contract (stx-transfer? net-amount tx-sender
+                        (get defendant escrow-data)
+                    )))
+                )
                 (map-set escrows escrow-id
                     (merge escrow-data { status: "completed" })
                 )
             )
             (begin
-                (try! (as-contract (stx-transfer? amount tx-sender (get plaintiff escrow-data))))
+                (let ((net-amount (distribute-fees amount (get arbitrator escrow-data))))
+                    (try! (as-contract (stx-transfer? net-amount tx-sender
+                        (get plaintiff escrow-data)
+                    )))
+                )
                 (map-set escrows escrow-id
                     (merge escrow-data { status: "refunded" })
                 )
@@ -342,6 +397,27 @@
             (merge escrow-data { expires-at: (+ (get expires-at escrow-data) additional-blocks) })
         )
         (ok true)
+    )
+)
+
+(define-public (withdraw-platform-fees (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (<= amount (var-get platform-fee-balance))
+            ERR_INSUFFICIENT_FEE_BALANCE
+        )
+        (try! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)))
+        (var-set platform-fee-balance (- (var-get platform-fee-balance) amount))
+        (ok amount)
+    )
+)
+
+(define-public (withdraw-arbitrator-earnings)
+    (let ((earnings (default-to u0 (map-get? arbitrator-earnings tx-sender))))
+        (asserts! (> earnings u0) ERR_INSUFFICIENT_FEE_BALANCE)
+        (try! (as-contract (stx-transfer? earnings tx-sender tx-sender)))
+        (map-delete arbitrator-earnings tx-sender)
+        (ok earnings)
     )
 )
 
@@ -546,9 +622,12 @@
             ))
             (milestone-amount (get amount milestone-data))
             (current-balance (unwrap! (map-get? escrow-funds escrow-id) ERR_ESCROW_NOT_FOUND))
+            (net-milestone-amount (distribute-fees milestone-amount (get arbitrator escrow-data)))
         )
         (begin
-            (try! (as-contract (stx-transfer? milestone-amount tx-sender (get defendant escrow-data))))
+            (try! (as-contract (stx-transfer? net-milestone-amount tx-sender
+                (get defendant escrow-data)
+            )))
 
             (map-set escrow-milestones milestone-key
                 (merge milestone-data {
@@ -719,4 +798,35 @@
         milestone-data (get completed milestone-data)
         false
     )
+)
+
+(define-read-only (get-platform-fee-balance)
+    (var-get platform-fee-balance)
+)
+
+(define-read-only (get-total-platform-fees-collected)
+    (var-get total-platform-fees-collected)
+)
+
+(define-read-only (get-arbitrator-earnings (arbitrator principal))
+    (default-to u0 (map-get? arbitrator-earnings arbitrator))
+)
+
+(define-read-only (get-fee-rates)
+    {
+        platform-fee-rate: PLATFORM_FEE_RATE,
+        arbitrator-fee-rate: ARBITRATOR_FEE_RATE,
+        fee-denominator: FEE_DENOMINATOR,
+    }
+)
+
+(define-read-only (calculate-fees-for-amount (amount uint))
+    {
+        platform-fee: (calculate-platform-fee amount),
+        arbitrator-fee: (calculate-arbitrator-fee amount),
+        net-amount: (- amount
+            (+ (calculate-platform-fee amount) (calculate-arbitrator-fee amount))
+        ),
+        total-fees: (+ (calculate-platform-fee amount) (calculate-arbitrator-fee amount)),
+    }
 )

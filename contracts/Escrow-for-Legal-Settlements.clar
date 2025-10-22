@@ -41,6 +41,8 @@
         plaintiff-agrees: bool,
         defendant-agrees: bool,
         arbitrator-decision: (optional bool),
+        cancel-by-plaintiff: bool,
+        cancel-by-defendant: bool,
     }
 )
 
@@ -120,6 +122,8 @@
             plaintiff-agrees: false,
             defendant-agrees: false,
             arbitrator-decision: none,
+            cancel-by-plaintiff: false,
+            cancel-by-defendant: false,
         })
 
         (map-set escrow-funds escrow-id amount)
@@ -442,6 +446,39 @@
     )
 )
 
+(define-public (request-cancel-escrow (escrow-id uint))
+    (let (
+            (escrow-data (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+            (amount (unwrap! (map-get? escrow-funds escrow-id) ERR_ESCROW_NOT_FOUND))
+        )
+        (asserts! (is-eq (get status escrow-data) "pending") ERR_ESCROW_NOT_PENDING)
+        (asserts!
+            (or
+                (is-eq tx-sender (get plaintiff escrow-data))
+                (is-eq tx-sender (get defendant escrow-data))
+            )
+            ERR_INVALID_PARTY
+        )
+        (let ((updated (if (is-eq tx-sender (get plaintiff escrow-data))
+                        (merge escrow-data { cancel-by-plaintiff: true })
+                        (merge escrow-data { cancel-by-defendant: true })
+                    )))
+            (begin
+                (map-set escrows escrow-id updated)
+                (if (and (get cancel-by-plaintiff updated) (get cancel-by-defendant updated))
+                    (begin
+                        (try! (as-contract (stx-transfer? amount tx-sender (get plaintiff escrow-data))))
+                        (map-set escrows escrow-id (merge updated { status: "mutually-cancelled" }))
+                        (map-delete escrow-funds escrow-id)
+                        (ok true)
+                    )
+                    (ok true)
+                )
+            )
+        )
+    )
+)
+
 (define-public (bulk-create-escrows (escrow-list (list
     10
     {
@@ -512,6 +549,8 @@
             plaintiff-agrees: false,
             defendant-agrees: false,
             arbitrator-decision: none,
+            cancel-by-plaintiff: false,
+            cancel-by-defendant: false,
         })
 
         (map-set escrow-funds escrow-id total-amount)
@@ -829,4 +868,15 @@
         ),
         total-fees: (+ (calculate-platform-fee amount) (calculate-arbitrator-fee amount)),
     }
+)
+
+(define-read-only (get-cancel-status (escrow-id uint))
+    (match (map-get? escrows escrow-id)
+        escrow-data (some {
+            cancel-by-plaintiff: (get cancel-by-plaintiff escrow-data),
+            cancel-by-defendant: (get cancel-by-defendant escrow-data),
+            both-cancelled: (and (get cancel-by-plaintiff escrow-data) (get cancel-by-defendant escrow-data)),
+        })
+        none
+    )
 )

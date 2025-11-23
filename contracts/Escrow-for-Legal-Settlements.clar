@@ -451,7 +451,9 @@
             (escrow-data (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
             (amount (unwrap! (map-get? escrow-funds escrow-id) ERR_ESCROW_NOT_FOUND))
         )
-        (asserts! (is-eq (get status escrow-data) "pending") ERR_ESCROW_NOT_PENDING)
+        (asserts! (is-eq (get status escrow-data) "pending")
+            ERR_ESCROW_NOT_PENDING
+        )
         (asserts!
             (or
                 (is-eq tx-sender (get plaintiff escrow-data))
@@ -460,15 +462,19 @@
             ERR_INVALID_PARTY
         )
         (let ((updated (if (is-eq tx-sender (get plaintiff escrow-data))
-                        (merge escrow-data { cancel-by-plaintiff: true })
-                        (merge escrow-data { cancel-by-defendant: true })
-                    )))
+                (merge escrow-data { cancel-by-plaintiff: true })
+                (merge escrow-data { cancel-by-defendant: true })
+            )))
             (begin
                 (map-set escrows escrow-id updated)
                 (if (and (get cancel-by-plaintiff updated) (get cancel-by-defendant updated))
                     (begin
-                        (try! (as-contract (stx-transfer? amount tx-sender (get plaintiff escrow-data))))
-                        (map-set escrows escrow-id (merge updated { status: "mutually-cancelled" }))
+                        (try! (as-contract (stx-transfer? amount tx-sender
+                            (get plaintiff escrow-data)
+                        )))
+                        (map-set escrows escrow-id
+                            (merge updated { status: "mutually-cancelled" })
+                        )
                         (map-delete escrow-funds escrow-id)
                         (ok true)
                     )
@@ -878,5 +884,79 @@
             both-cancelled: (and (get cancel-by-plaintiff escrow-data) (get cancel-by-defendant escrow-data)),
         })
         none
+    )
+)
+
+(define-data-var escrow-template-nonce uint u0)
+
+(define-map escrow-templates
+    uint
+    {
+        creator: principal,
+        arbitrator: principal,
+        default-duration-blocks: uint,
+        default-settlement-terms: (string-ascii 500),
+        active: bool,
+    }
+)
+
+(define-public (create-escrow-template
+        (arbitrator principal)
+        (default-duration-blocks uint)
+        (default-terms (string-ascii 500))
+    )
+    (let ((template-id (+ (var-get escrow-template-nonce) u1)))
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (> default-duration-blocks u0) ERR_INVALID_AMOUNT)
+        (map-set escrow-templates template-id {
+            creator: tx-sender,
+            arbitrator: arbitrator,
+            default-duration-blocks: default-duration-blocks,
+            default-settlement-terms: default-terms,
+            active: true,
+        })
+        (var-set escrow-template-nonce template-id)
+        (ok template-id)
+    )
+)
+
+(define-public (set-escrow-template-active
+        (template-id uint)
+        (active bool)
+    )
+    (let ((template (unwrap! (map-get? escrow-templates template-id) ERR_ESCROW_NOT_FOUND)))
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (map-set escrow-templates template-id (merge template { active: active }))
+        (ok active)
+    )
+)
+
+(define-read-only (get-escrow-template (template-id uint))
+    (map-get? escrow-templates template-id)
+)
+
+(define-public (create-escrow-from-template
+        (template-id uint)
+        (plaintiff principal)
+        (defendant principal)
+        (amount uint)
+        (duration-override (optional uint))
+        (terms-override (optional (string-ascii 500)))
+    )
+    (let (
+            (template (unwrap! (map-get? escrow-templates template-id) ERR_ESCROW_NOT_FOUND))
+            (duration (match duration-override
+                d
+                d (get default-duration-blocks template)
+            ))
+            (terms (match terms-override
+                t
+                t (get default-settlement-terms template)
+            ))
+        )
+        (asserts! (is-eq (get active template) true) ERR_ESCROW_NOT_FOUND)
+        (create-escrow plaintiff defendant (get arbitrator template) amount terms
+            duration
+        )
     )
 )
